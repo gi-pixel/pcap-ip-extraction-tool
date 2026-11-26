@@ -13,6 +13,7 @@ from .models import IPStats, ParseSummary
 _TOP_PORTS_JSON = 10
 _TOP_PORTS_TABLE = 3
 
+
 def _fmt_ts(ts: float | None) -> str:
     if ts is None:
         return "n/a"
@@ -20,11 +21,16 @@ def _fmt_ts(ts: float | None) -> str:
 
 
 def format_table(
-    stats: list[IPStats], summary: ParseSummary, show_ports: bool = False
+    stats: list[IPStats],
+    summary: ParseSummary,
+    show_ports: bool = False,
+    show_names: bool = False,
 ) -> str:
     headers = ["IP", "scope", "sent", "received", "ip bytes"]
     if show_ports:
         headers.extend(["protocols", "top ports"])
+    if show_names:
+        headers.append("names")
     headers.extend(["first seen", "last seen"])
     rows = []
     for s in stats:
@@ -37,6 +43,8 @@ def format_table(
         ]
         if show_ports:
             row.extend([_fmt_protocols(s.protocols), _fmt_top_ports(s.ports)])
+        if show_names:
+            row.append(_fmt_names(s.names))
         row.extend([_fmt_ts(s.first_seen), _fmt_ts(s.last_seen)])
         rows.append(row)
 
@@ -64,6 +72,7 @@ def _summary_lines(summary: ParseSummary) -> list[str]:
         f"public IPs named:    {summary.public_ips_named} of {summary.public_ips_total}",
     ]
 
+
 def format_json(stats: list[IPStats], summary: ParseSummary) -> str:
     payload = {
         "ips": [
@@ -81,11 +90,15 @@ def format_json(stats: list[IPStats], summary: ParseSummary) -> str:
                 "first_seen_iso": _fmt_ts(s.first_seen),
                 "last_seen_iso": _fmt_ts(s.last_seen),
                 "enriched": s.enriched,
-                "enriched": s.enriched,
                 "protocols": s.protocols,
-                "ports": {f"{proto}/{port}": [tx, rx] for (proto, port), (tx, rx) in s.ports.items()},
+                "ports": {
+                    f"{proto}/{port}": [tx, rx]
+                    for (proto, port), (tx, rx) in s.ports.items()
+                },
                 "top_ports": _top_ports_json(s.ports),
                 "ports_overflow": s.ports_overflow,
+                "names": {src: sorted(ns) for src, ns in s.names.items()},
+                "names_overflow": s.names_overflow,
             }
             for s in stats
         ],
@@ -96,19 +109,28 @@ def format_json(stats: list[IPStats], summary: ParseSummary) -> str:
             "skipped_malformed": summary.skipped_malformed,
             "public_ips_named": summary.public_ips_named,
             "public_ips_total": summary.public_ips_total,
+            "dns_responses_parsed": summary.dns_responses_parsed,
+            "tls_client_hellos_parsed": summary.tls_client_hellos_parsed,
+            "names_extracted": summary.names_extracted,
+            "names_overflow": summary.names_overflow,
         },
     }
     return json.dumps(payload, indent=2)
 
 
 def format_csv(
-    stats: list[IPStats], summary: ParseSummary, show_ports: bool = False
+    stats: list[IPStats],
+    summary: ParseSummary,
+    show_ports: bool = False,
+    show_names: bool = False,
 ) -> str:
     buf = io.StringIO()
     writer = csv.writer(buf)
     header = ["ip", "scope", "packets_sent", "packets_received", "ip_bytes"]
     if show_ports:
         header.extend(["protocols", "top_ports"])
+    if show_names:
+        header.append("names")
     header.extend(["first_seen", "last_seen"])
     writer.writerow(header)
     for s in stats:
@@ -121,12 +143,15 @@ def format_csv(
         ]
         if show_ports:
             row.extend([_fmt_protocols(s.protocols), _fmt_top_ports(s.ports)])
+        if show_names:
+            row.append(_fmt_names(s.names))
         row.extend([_fmt_ts(s.first_seen), _fmt_ts(s.last_seen)])
         writer.writerow(row)
     writer.writerow([])
     for line in _summary_lines(summary):
         writer.writerow([line])
     return buf.getvalue()
+
 
 def _top_ports_json(ports: dict[tuple[str, int], list[int]]) -> list[dict]:
     """Up to 10 top ports, sorted by total desc, then proto, then port."""
@@ -155,3 +180,12 @@ def _fmt_top_ports(ports: dict[tuple[str, int], list[int]]) -> str:
     ]
     items.sort(key=lambda x: (-x[2], x[0], x[1]))
     return " ".join(f"{proto}/{port}" for proto, port, _ in items[:_TOP_PORTS_TABLE]) or "-"
+
+
+def _fmt_names(names: dict[str, set[str]]) -> str:
+    """e.g. 'dns:google.com sni:dns.google' sorted by source then name."""
+    items: list[str] = []
+    for src in sorted(names):
+        for name in sorted(names[src]):
+            items.append(f"{src}:{name}")
+    return " ".join(items) if items else "-"

@@ -13,7 +13,6 @@ from .enrich import (
     RDAPEnricher, ReverseDNSEnricher, TorEnricher, run_enrichers,
 )
 from .aggregate import Aggregator
-from .enrich import ASNEnricher, CachingEnricher, Enricher, GeoEnricher, run_enrichers
 from .extract import MalformedPacket, extract_record, UnsupportedLinktype
 from .formatters import format_csv, format_json, format_table
 from .models import IPStats, ParseSummary
@@ -45,6 +44,7 @@ def _build_enrichers(names: list[str] | None, mmdb_dir: str | None = None) -> li
             raise ValueError(f"Unknown enricher: {name}")
     return out
 
+
 def _positive_int(value: str) -> int:
     try:
         n = int(value)
@@ -53,6 +53,7 @@ def _positive_int(value: str) -> int:
     if n <= 0:
         raise argparse.ArgumentTypeError(f"must be a positive integer, got {n}")
     return n
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -104,6 +105,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Add protocol and port breakdown columns",
     )
     parser.add_argument(
+        "--names",
+        action="store_true",
+        help="Add a names column (DNS, mDNS, TLS SNI) to the table and CSV output",
+    )
+    parser.add_argument(
         "--enrich-data",
         metavar="DIR_OR_FILE",
         default=None,
@@ -119,6 +125,14 @@ def _sort_key(stat: IPStats, sort: str):
     if sort == "bytes":
         return stat.total_bytes
     return stat.first_seen if stat.first_seen is not None else float("-inf")
+
+
+def _has_any_name(stat: IPStats) -> bool:
+    """True if this IP got a name from the capture or from rdns."""
+    if any(stat.names.values()):
+        return True
+    rdns = stat.enriched.get("rdns")
+    return isinstance(rdns, dict) and bool(rdns.get("rdns"))
 
 
 def run(args: argparse.Namespace) -> int:
@@ -147,6 +161,11 @@ def run(args: argparse.Namespace) -> int:
                 summary.skipped_non_ip += 1
                 continue
             summary.ip_packets += 1
+            if record.is_dns_response:
+                summary.dns_responses_parsed += 1
+            if record.is_client_hello:
+                summary.tls_client_hellos_parsed += 1
+            summary.names_extracted += len(record.name_hints)
             aggregator.add(record)
     except CaptureError as exc:
         print(f"pcapscope: error: {exc}", file=sys.stderr)
@@ -178,12 +197,23 @@ def run(args: argparse.Namespace) -> int:
         print(f"pcapscope: error: {exc}", file=sys.stderr)
         return 1
 
+    # Summary counters that depend on the displayed set.
+    summary.names_overflow = sum(s.names_overflow for s in stats)
+    summary.public_ips_total = sum(1 for s in stats if s.scope == "public")
+    summary.public_ips_named = sum(
+        1 for s in stats if s.scope == "public" and _has_any_name(s)
+    )
+
     if args.format == "json":
         output = format_json(stats, summary)
     elif args.format == "csv":
-        output = format_csv(stats, summary, show_ports=args.ports)
+        output = format_csv(
+            stats, summary, show_ports=args.ports, show_names=args.names
+        )
     else:
-        output = format_table(stats, summary, show_ports=args.ports)
+        output = format_table(
+            stats, summary, show_ports=args.ports, show_names=args.names
+        )
 
     if args.output:
         try:
@@ -239,6 +269,7 @@ def _update_data(argv: list[str]) -> int:
     print("Downloading GeoLite2-Country...", file=sys.stderr)
     ok_country = download_geolite2("country", key)
     return 0 if ok_asn and ok_country else 1
+
 
 if __name__ == "__main__":
     sys.exit(main())

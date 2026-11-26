@@ -17,6 +17,26 @@ from helpers import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _no_network(monkeypatch):
+    """Fail any real outbound socket.connect during tests.
+
+    Makes the "all offline" claim machine-checked: if a test ever sneaks in a
+    real network call, it dies here instead of succeeding on a developer
+    machine with internet access. Tests that need to stub network I/O must
+    monkeypatch the calling module (urllib.request.urlopen, socket.gethostbyaddr,
+    etc.) — they never reach socket.socket.connect.
+    """
+    import socket
+
+    def guarded(self, address):
+        raise OSError(
+            f"network disabled during tests (attempted connect to {address!r})"
+        )
+
+    monkeypatch.setattr(socket.socket, "connect", guarded)
+
+
 @pytest.fixture
 def fixtures_dir(tmp_path):
     return tmp_path
@@ -106,6 +126,7 @@ def pcapng_be(fixtures_dir):
     path = fixtures_dir / "be.pcapng"
     path.write_bytes(_pcapng_be([(1_700_000_000, 0, ipv4)]))
     return path
+
 
 @pytest.fixture
 def pcapng_multi_section(fixtures_dir):

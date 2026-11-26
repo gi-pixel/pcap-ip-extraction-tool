@@ -6,7 +6,8 @@ import socket
 
 import dpkt
 
-from .models import PacketRecord
+from .models import NameHint, PacketRecord
+from .names import parse_dns_payload, parse_sni_payload
 
 # Protocol numbers from IP headers.
 _PROTO_NAMES = {6: "TCP", 17: "UDP", 1: "ICMP", 58: "ICMP"}  # 58 = ICMPv6
@@ -34,6 +35,7 @@ class UnsupportedLinktype(Exception):
     def __init__(self, linktype: int) -> None:
         self.linktype = linktype
         super().__init__(f"unsupported link type {linktype}")
+
 
 class MalformedPacket(Exception):
     """Raised when a packet's bytes cannot be parsed."""
@@ -107,8 +109,6 @@ def _strip_ethernet(raw: bytes) -> bytes | None:
 def _extract_ipv4(timestamp: float, payload: bytes) -> PacketRecord:
     captured = len(payload)
 
-    # Header-only checks first. These reject genuinely corrupt packets, not
-    # snaplen-truncated ones.
     if captured < 20:
         raise MalformedPacket(
             f"IPv4 packet too short for header: {captured} bytes"
@@ -127,9 +127,6 @@ def _extract_ipv4(timestamp: float, payload: bytes) -> PacketRecord:
         raise MalformedPacket(f"Malformed IPv4 packet: {exc}") from exc
 
     total_len = ip.len
-    # Total length 0 is valid: TCP segmentation offload on the sending host
-    # leaves the field at 0 and fills it in later (Wireshark warns on this).
-    # In that case, fall back to the captured length.
     if total_len == 0:
         byte_count = captured
     elif total_len < ihl:
@@ -137,7 +134,6 @@ def _extract_ipv4(timestamp: float, payload: bytes) -> PacketRecord:
             f"IPv4 total length {total_len} below header length {ihl}"
         )
     else:
-        # Snaplen truncation is normal; do not reject when captured < total_len.
         byte_count = total_len
 
     src = socket.inet_ntop(socket.AF_INET, ip.src)
@@ -151,7 +147,20 @@ def _extract_ipv4(timestamp: float, payload: bytes) -> PacketRecord:
         if ports is not None:
             src_port, dst_port = ports
 
-    return PacketRecord(timestamp, src, dst, protocol, byte_count, src_port, dst_port)
+    name_hints: list[NameHint] = []
+    is_dns_response = False
+    is_client_hello = False
+    if src_port is not None and dst_port is not None:
+        name_hints, is_dns_response, is_client_hello = _names_from_transport(
+            payload, ihl, ip.p, src_port, dst_port, dst
+        )
+
+    return PacketRecord(
+        timestamp, src, dst, protocol, byte_count, src_port, dst_port,
+        name_hints=name_hints,
+        is_dns_response=is_dns_response,
+        is_client_hello=is_client_hello,
+    )
 
 
 def _extract_ipv6(timestamp: float, payload: bytes) -> PacketRecord:
@@ -167,9 +176,6 @@ def _extract_ipv6(timestamp: float, payload: bytes) -> PacketRecord:
         raise MalformedPacket(f"Malformed IPv6 packet: {exc}") from exc
 
     plen = ip6.plen
-    # plen == 0 means either a zero-payload packet or a jumbogram whose real
-    # length is in a Hop-by-Hop Jumbo Payload option. In both cases, use the
-    # captured length. Snaplen truncation is not an error.
     byte_count = 40 + plen if plen > 0 else captured
 
     src = socket.inet_ntop(socket.AF_INET6, ip6.src)
@@ -178,21 +184,64 @@ def _extract_ipv6(timestamp: float, payload: bytes) -> PacketRecord:
 
     src_port: int | None = None
     dst_port: int | None = None
+    ext_len: int | None = None
     if ip6.p in (6, 17):
-        # ip6.p is the protocol after extension-header walk, but the payload
-        # offset is 40 + total extension-header length. dpkt exposes the
-        # extension-header length via `ip6.opt_len` for the chain it walked.
-        # Safer: use the packet length minus the transport payload length.
-        # dpkt sets ip6.data to the transport-layer payload, but for truncated
-        # packets that's unreliable. Compute offset from the header chain.
         ext_len = _ipv6_extension_header_length(payload, ip6.nxt)
         if ext_len is not None:
             ports = _read_transport_ports(payload, 40 + ext_len)
             if ports is not None:
                 src_port, dst_port = ports
 
-    return PacketRecord(timestamp, src, dst, protocol, byte_count, src_port, dst_port)
+    name_hints: list[NameHint] = []
+    is_dns_response = False
+    is_client_hello = False
+    if src_port is not None and dst_port is not None and ext_len is not None:
+        name_hints, is_dns_response, is_client_hello = _names_from_transport(
+            payload, 40 + ext_len, ip6.p, src_port, dst_port, dst
+        )
 
+    return PacketRecord(
+        timestamp, src, dst, protocol, byte_count, src_port, dst_port,
+        name_hints=name_hints,
+        is_dns_response=is_dns_response,
+        is_client_hello=is_client_hello,
+    )
+
+
+def _names_from_transport(
+    payload: bytes,
+    header_offset: int,
+    protocol: int,
+    src_port: int,
+    dst_port: int,
+    dst_ip: str,
+) -> tuple[list[NameHint], bool, bool]:
+    """Return (name_hints, is_dns_response, is_client_hello) for one packet."""
+    hints: list[NameHint] = []
+    is_dns_response = False
+    is_client_hello = False
+
+    if protocol == 17:  # UDP
+        if 53 in (src_port, dst_port) or 5353 in (src_port, dst_port):
+            source = "mdns" if 5353 in (src_port, dst_port) else "dns"
+            dns_payload = payload[header_offset + 8:]  # UDP header is 8 bytes
+            if dns_payload:
+                hs, is_resp = parse_dns_payload(dns_payload, source)
+                hints.extend(hs)
+                is_dns_response = is_resp
+    elif protocol == 6:  # TCP
+        if dst_port == 443 and header_offset + 13 <= len(payload):
+            tcp_data_off = (payload[header_offset + 12] >> 4) * 4
+            if tcp_data_off < 20:
+                tcp_data_off = 20
+            tls_payload = payload[header_offset + tcp_data_off:]
+            if tls_payload:
+                sni = parse_sni_payload(tls_payload)
+                if sni:
+                    hints.append(NameHint("sni", sni, dst_ip))
+                    is_client_hello = True
+
+    return hints, is_dns_response, is_client_hello
 
 
 def _is_non_first_fragment(ip: "dpkt.ip.IP") -> bool:
@@ -219,31 +268,21 @@ def _ipv6_extension_header_length(payload: bytes, first_next_header: int) -> int
     Returns 0 if no extension headers are present, or None if the walk runs
     out of captured bytes.
     """
-    # Extension header type numbers that we walk past to find the transport header.
-    #   0   = Hop-by-Hop Options
-    #   43  = Routing
-    #   60  = Destination Options
-    #   51  = Authentication Header (different length encoding: (len+2)*4)
-    #   44  = Fragment (fixed 8 bytes; may not contain ports if not first fragment)
-    #   50  = ESP (encrypted; no ports visible)
-    # TCP = 6, UDP = 17: these are transport, stop.
     offset = 40
     nxt = first_next_header
     while True:
-        if nxt in (6, 17, 58):  # transport or ICMPv6 (ICMPv6 has no ports)
+        if nxt in (6, 17, 58):
             return offset - 40
         if nxt == 44:  # Fragment header: 8 bytes fixed
             if len(payload) < offset + 8:
                 return None
-            # Fragment offset in bits 3-15 of the second 16-bit word.
             frag_field = int.from_bytes(payload[offset + 2 : offset + 4], "big")
-            # offset in 8-byte units; if > 0, not the first fragment: no ports.
             if (frag_field >> 3) > 0:
-                return None  # signal "no ports available"
+                return None
             nxt = payload[offset]
             offset += 8
             continue
-        if nxt == 51:  # Authentication Header: (len + 2) * 4 bytes
+        if nxt == 51:  # Authentication Header
             if len(payload) < offset + 2:
                 return None
             ah_len = (payload[offset + 1] + 2) * 4
@@ -252,7 +291,7 @@ def _ipv6_extension_header_length(payload: bytes, first_next_header: int) -> int
             nxt = payload[offset]
             offset += ah_len
             continue
-        if nxt in (0, 43, 60):  # Hop-by-Hop, Routing, Destination Options
+        if nxt in (0, 43, 60):  # HBH, Routing, DestOpts
             if len(payload) < offset + 2:
                 return None
             ext_len = (payload[offset + 1] + 1) * 8
@@ -261,5 +300,4 @@ def _ipv6_extension_header_length(payload: bytes, first_next_header: int) -> int
             nxt = payload[offset]
             offset += ext_len
             continue
-        # Unknown extension header or ESP: we can't find the transport header.
         return None

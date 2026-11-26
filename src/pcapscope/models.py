@@ -7,22 +7,32 @@ from typing import Any
 
 
 @dataclass
+class NameHint:
+    """A hostname associated with one specific IP, derived from the capture."""
+
+    source: str  # 'dns', 'mdns', 'sni'
+    name: str
+    ip: str
+
+
+@dataclass
 class PacketRecord:
     """A single parsed IP packet, reduced to the fields the pipeline needs."""
 
     timestamp: float
     src_ip: str
     dst_ip: str
-    protocol: str  # TCP, UDP, ICMP, OTHER
+    protocol: str
     length: int
     src_port: int | None = None
     dst_port: int | None = None
+    name_hints: list[NameHint] = field(default_factory=list)
+    is_dns_response: bool = False
+    is_client_hello: bool = False
 
 
 @dataclass
 class IPStats:
-    """Aggregated statistics for a single IP address."""
-
     ip: str
     packets_sent: int = 0
     packets_received: int = 0
@@ -35,6 +45,8 @@ class IPStats:
     protocols: dict[str, int] = field(default_factory=dict)
     ports: dict[tuple[str, int], list[int]] = field(default_factory=dict)
     ports_overflow: int = 0
+    names: dict[str, set[str]] = field(default_factory=dict)
+    names_overflow: int = 0
 
     @property
     def total_packets(self) -> int:
@@ -53,3 +65,7 @@ class ParseSummary:
     skipped_malformed: int = 0
     public_ips_named: int = 0
     public_ips_total: int = 0
+    dns_responses_parsed: int = 0
+    tls_client_hellos_parsed: int = 0
+    names_extracted: int = 0
+    names_overflow: int = 0
